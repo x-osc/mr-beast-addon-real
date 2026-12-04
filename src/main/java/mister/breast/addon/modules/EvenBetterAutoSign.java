@@ -20,8 +20,7 @@ import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.orbit.EventHandler;
-import net.minecraft.client.gui.screens.inventory.HangingSignEditScreen;
-import net.minecraft.client.gui.screens.inventory.SignEditScreen;
+import net.minecraft.client.gui.screens.inventory.AbstractSignEditScreen;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -29,8 +28,10 @@ import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.HangingSignItem;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.CeilingHangingSignBlock;
 import net.minecraft.world.level.block.WallHangingSignBlock;
@@ -38,19 +39,37 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.RotationSegment;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import mister.breast.addon.MrBeastAddon;
+import org.meteordev.starscript.Script;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
+import java.util.function.IntFunction;
+import java.util.function.Predicate;
 
 public class EvenBetterAutoSign extends Module {
+    private final SettingGroup sgGeneral = settings.getDefaultGroup();
     final SettingGroup sgSign = settings.createGroup("Normal Sign Text");
     final SettingGroup sgPreset = settings.createGroup("Presets");
     final SettingGroup sgSignAura = settings.createGroup("Sign Aura");
     final SettingGroup sgExtra = settings.createGroup("Visible");
     private final SettingGroup sgPlace = settings.createGroup("Auto Place");
+
+    // Some servers (e.g. 2b2t) reject sign update packets sent too soon after the click/swing that opened the sign,
+    // so every action is queued and sent with this many ticks between them (same approach as Meteor's AutoSign).
+    private final Setting<Integer> packetDelay = sgGeneral.add(new IntSetting.Builder()
+            .name("delay")
+            .description("The tick delay between sign update / interaction packets.")
+            .defaultValue(10)
+            .range(0, 100)
+            .sliderRange(0, 100)
+            .build()
+    );
 
     private final Setting<Boolean> autoPlace = sgPlace.add(new BoolSetting.Builder()
             .name("auto-place")
@@ -207,14 +226,21 @@ public class EvenBetterAutoSign extends Module {
             .build()
     );
 
-    private BlockPos editRearPos = null;
+    private final Queue<Runnable> queue = new ArrayDeque<>();
+    private int queueTimer = 0;
+
+    // Sign we re-opened to write its back side, and when (expires so a failed re-open doesn't poison later opens)
+    private BlockPos pendingRearPos = null;
+    private long pendingRearTime = 0;
+    private static final long PENDING_REAR_TIMEOUT_MS = 10_000;
+
     private final ArrayList<BlockPos> openedSigns = new ArrayList<>();
-    private int timer = 0;
-    private Boolean warned = false;
+    private int auraTimer = 0;
+    private boolean warned = false;
     private BlockPos lastPlacedBlock = null;
     private Direction lastPlacedSide = Direction.UP;
     private int placeTimer = 0;
-    private boolean interactingsign = false;
+    private boolean interactingSign = false;
     private int presetIndex = 0;
 
     public EvenBetterAutoSign() {
@@ -234,16 +260,51 @@ public class EvenBetterAutoSign extends Module {
     private void resetState() {
         lastPlacedBlock = null;
         lastPlacedSide = Direction.UP;
-        interactingsign = false;
+        interactingSign = false;
         placeTimer = 0;
         warned = false;
-        timer = 0;
+        auraTimer = 0;
         openedSigns.clear();
-        editRearPos = null;
+        pendingRearPos = null;
+        queue.clear();
+        queueTimer = 0;
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private boolean isBusy() {
+        return !queue.isEmpty() || pendingRearPos != null;
+    }
+
+    private BlockHitResult signHit(BlockPos pos, Direction side) {
+        return new BlockHitResult(Vec3.atCenterOf(pos), side, pos, false);
+    }
+
+    /** Interacts with a block through the game mode so the packet gets a correct sequence id, then swings like vanilla. */
+    private void interact(InteractionHand hand, BlockHitResult hit) {
+        if (mc.player == null || mc.gameMode == null) return;
+        interactingSign = true;
+        try {
+            var swingAnimation = mc.player.getItemInHand(hand).getInteractAnimation();
+            if (mc.gameMode.useItemOn(mc.player, hand, hit) instanceof InteractionResult.Success success
+                    && success.swingSource() == InteractionResult.SwingSource.PREDICTED) {
+                mc.player.swing(hand, swingAnimation, false);
+            }
+        } finally {
+            interactingSign = false;
+        }
+    }
+
+    private boolean signExists(BlockPos pos) {
+        return mc.level != null && mc.level.getBlockEntity(pos) instanceof SignBlockEntity;
+    }
+
+    private boolean inReach(BlockPos pos) {
+        return mc.player != null && mc.player.getEyePosition().distanceTo(Vec3.atCenterOf(pos)) <= mc.player.blockInteractionRange();
     }
 
     private void placeSign(BlockPos targetPos, Direction lastHitSide) {
-        if (mc.player == null || mc.gameMode == null) return;
+        if (mc.player == null || mc.gameMode == null || mc.level == null) return;
 
         FindItemResult signSlot = InvUtils.findInHotbar(itemStack ->
                 itemStack.is(ItemTags.SIGNS) && !(itemStack.getItem() instanceof HangingSignItem) && !signTypes.get().contains(itemStack.getItem()));
@@ -258,41 +319,54 @@ public class EvenBetterAutoSign extends Module {
             return;
         }
 
-        Item itemInSlot = mc.player.getInventory().getItem(signSlot.slot()).getItem();
-        boolean isHangingItem = itemInSlot instanceof HangingSignItem;
+        boolean isHangingItem = mc.player.getInventory().getItem(signSlot.slot()).getItem() instanceof HangingSignItem;
 
-        Direction sideToClick;
-        BlockPos placeOnPos;
+        // Standing signs go on top of the block; hanging signs hang off the clicked face (or underneath if it was the top).
+        Direction sideToClick = isHangingItem ? (lastHitSide == Direction.UP ? Direction.DOWN : lastHitSide) : Direction.UP;
 
-        if (isHangingItem) {
-            placeOnPos = targetPos;
-            if (lastHitSide == Direction.UP) {
-                sideToClick = Direction.DOWN;
-            } else {
-                sideToClick = lastHitSide;
-            }
-        } else {
-            placeOnPos = targetPos.above();
-            sideToClick = Direction.UP;
-        }
+        BlockPos signPos = targetPos.relative(sideToClick);
+        if (!mc.level.getBlockState(signPos).canBeReplaced()) return;
 
-        int oldSlot = mc.player.getInventory().getSelectedSlot();
-        InvUtils.swap(signSlot.slot(), true);
-
-        Vec3 hitVec = isHangingItem
-                ? Vec3.atCenterOf(placeOnPos).add(
+        Vec3 hitVec = Vec3.atCenterOf(targetPos).add(
                 sideToClick.getStepX() * 0.5,
                 sideToClick.getStepY() * 0.5,
-                sideToClick.getStepZ() * 0.5)
-                : Vec3.atCenterOf(placeOnPos).add(0, 1, 0);
+                sideToClick.getStepZ() * 0.5);
 
-        BlockHitResult hitResult = new BlockHitResult(hitVec, sideToClick, placeOnPos, false);
+        InvUtils.swap(signSlot.slot(), true);
+        interact(InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, sideToClick, targetPos, false));
+        InvUtils.swapBack();
+    }
 
-        interactingsign = true;
-        mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hitResult, 0));
-        interactingsign = false;
+    /** Uses the first item matching the predicate (hotbar, offhand or main inventory) on the sign. */
+    private void useItemOnSign(BlockPos pos, Predicate<ItemStack> predicate) {
+        if (mc.player == null || !signExists(pos) || !inReach(pos)) return;
 
-        InvUtils.swap(oldSlot, true);
+        FindItemResult result = InvUtils.find(predicate);
+        if (!result.found()) return;
+
+        BlockHitResult hit = signHit(pos, Direction.UP);
+
+        if (result.isOffhand()) {
+            interact(InteractionHand.OFF_HAND, hit);
+        } else if (result.isHotbar()) {
+            InvUtils.swap(result.slot(), true);
+            interact(InteractionHand.MAIN_HAND, hit);
+            InvUtils.swapBack();
+        } else if (result.isMain()) {
+            int selected = mc.player.getInventory().getSelectedSlot();
+            InvUtils.quickSwap().fromId(selected).to(result.slot());
+            interact(InteractionHand.MAIN_HAND, hit);
+            InvUtils.quickSwap().fromId(selected).to(result.slot());
+        }
+    }
+
+    private void queueDecorations(BlockPos pos) {
+        if (autoDye.get() && !dyeColors.get().isEmpty()) {
+            queue.add(() -> useItemOnSign(pos, stack -> dyeColors.get().contains(stack.getItem())));
+        }
+        if (autoGlow.get()) {
+            queue.add(() -> useItemOnSign(pos, stack -> stack.is(Items.GLOW_INK_SAC)));
+        }
     }
 
     private void cyclePreset() {
@@ -317,163 +391,133 @@ public class EvenBetterAutoSign extends Module {
         return List.of(lineOnedif, lineTwodif, lineThreedif, lineFourdif).get(i).get();
     }
 
-    @EventHandler
-    private void onBlockPlace(PacketEvent.Send event) {
-        if (mc.level == null || !autoPlace.get() || interactingsign) return;
-
-        if (event.packet instanceof ServerboundUseItemOnPacket packet) {
-            BlockHitResult hit = packet.hitResult();
-            if (hit.getType() == BlockHitResult.Type.BLOCK) {
-                lastPlacedBlock = hit.getBlockPos();
-                lastPlacedSide = hit.getDirection();
-                placeTimer = placeDelay.get();
-            }
+    private List<String> buildLines(IntFunction<String> source) {
+        List<String> lines = new ArrayList<>(4);
+        for (int i = 0; i < 4; i++) {
+            Script script = MeteorStarscript.compile(source.apply(i));
+            String text = script == null ? null : MeteorStarscript.run(script);
+            lines.add(text == null ? "" : text);
         }
+        return lines;
+    }
+
+    // ---------------------------------------------------------------- events
+
+    @EventHandler
+    private void onSendPacket(PacketEvent.Send event) {
+        if (mc.level == null || mc.player == null || !autoPlace.get() || interactingSign) return;
+        if (!(event.packet instanceof ServerboundUseItemOnPacket packet)) return;
+
+        // Don't try to stack a sign onto a sign the player is placing / clicking themselves.
+        if (mc.player.getItemInHand(packet.hand()).is(ItemTags.SIGNS)) return;
+
+        BlockHitResult hit = packet.hitResult();
+        if (hit.getType() != BlockHitResult.Type.BLOCK) return;
+
+        lastPlacedBlock = hit.getBlockPos();
+        lastPlacedSide = hit.getDirection();
+        placeTimer = placeDelay.get();
     }
 
     @EventHandler
     private void onPreTick(TickEvent.Pre event) {
-        if (mc.player == null) return;
-        if (signAura.get() && mc.player.getMainHandItem().getItem() instanceof HangingSignItem && !warned) {
+        if (mc.player == null || mc.level == null) return;
+
+        boolean holdingHanging = mc.player.getMainHandItem().getItem() instanceof HangingSignItem;
+        if (signAura.get() && holdingHanging && !warned) {
             error("Sign Aura does not work properly with hanging signs when holding a hanging sign.");
             warned = true;
-        } else if (!(mc.player.getMainHandItem().getItem() instanceof HangingSignItem)) warned = false;
+        } else if (!holdingHanging) warned = false;
 
-        if (autoPlace.get()) {
-            placeTimer--;
-            if (placeTimer <= 0 && lastPlacedBlock != null) {
+        if (pendingRearPos != null && System.currentTimeMillis() - pendingRearTime > PENDING_REAR_TIMEOUT_MS) {
+            pendingRearPos = null;
+        }
+
+        if (autoPlace.get() && lastPlacedBlock != null) {
+            if (placeTimer > 0) placeTimer--;
+            if (placeTimer <= 0 && !isBusy()) {
                 placeSign(lastPlacedBlock, lastPlacedSide);
                 lastPlacedBlock = null;
-                placeTimer = placeDelay.get();
             }
         }
 
-        timer--;
-        if (!signAura.get() || timer > 0) return;
+        if (auraTimer > 0) auraTimer--;
+        if (!signAura.get() || auraTimer > 0 || isBusy()) return;
 
         for (BlockEntity block : Utils.blockEntities()) {
-            if (!(block instanceof SignBlockEntity) || mc.player.getEyePosition().distanceTo(Vec3.atCenterOf(block.getBlockPos())) >= signAuraRange.get()) continue;
+            if (!(block instanceof SignBlockEntity)) continue;
 
             BlockPos pos = block.getBlockPos();
             if (openedSigns.contains(pos)) continue;
+            if (mc.player.getEyePosition().distanceTo(Vec3.atCenterOf(pos)) >= signAuraRange.get()) continue;
 
-            interactingsign = true;
-            Runnable click = () -> mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, new BlockHitResult(new Vec3(pos.getX(), pos.getY(), pos.getZ()), Direction.UP, pos, false));
+            Runnable click = () -> interact(InteractionHand.MAIN_HAND, signHit(pos, Direction.UP));
             if (signAuraRotate.get()) Rotations.rotate(Rotations.getYaw(pos), Rotations.getPitch(pos), click);
             else click.run();
-            interactingsign = false;
 
             openedSigns.add(pos);
-            timer = signAuraDelay.get();
+            auraTimer = signAuraDelay.get();
             break;
         }
     }
 
     @EventHandler
+    private void onPostTick(TickEvent.Post event) {
+        // Same as Meteor's AutoSign: keep the timer reset while idle so a freshly queued packet always waits the full
+        // delay after the click/swing that opened the sign.
+        if (mc.player == null || queue.isEmpty()) {
+            queueTimer = 0;
+            return;
+        }
+
+        if (queueTimer < packetDelay.get()) {
+            queueTimer++;
+            return;
+        }
+
+        queueTimer = 0;
+        queue.poll().run();
+    }
+
+    @EventHandler
     private void onOpenScreen(OpenScreenEvent event) {
-        if (!(event.screen instanceof SignEditScreen) && !(event.screen instanceof HangingSignEditScreen)) return;
+        if (!(event.screen instanceof AbstractSignEditScreen) || mc.player == null || mc.level == null) return;
 
         SignBlockEntity sign = ((AbstractSignEditScreenAccessor) event.screen).meteor$getSign();
-        BlockPos pos = sign.getBlockPos();
-        boolean isFront = (editRearPos == null || !editRearPos.equals(pos));
-
-        if (isFront) {
-            List<String> lines = List.of(
-                    MeteorStarscript.run(MeteorStarscript.compile(frontText(0))),
-                    MeteorStarscript.run(MeteorStarscript.compile(frontText(1))),
-                    MeteorStarscript.run(MeteorStarscript.compile(frontText(2))),
-                    MeteorStarscript.run(MeteorStarscript.compile(frontText(3)))
-            );
-
-            mc.player.connection.send(new ServerboundSignUpdatePacket(
-                    pos,
-                    lines,
-                    SignTextSlot.FRONT
-            ));
-
-            if (bothside.get()) {
-                editRearPos = pos;
-
-                BlockState state = mc.level.getBlockState(pos);
-                Direction interactSide = Direction.DOWN;
-
-                if (state.getBlock() instanceof WallHangingSignBlock) {
-                    interactSide = state.getValue(WallHangingSignBlock.FACING).getOpposite();
-                } else if (state.getBlock() instanceof CeilingHangingSignBlock) {
-                    int rotation = state.getValue(CeilingHangingSignBlock.ROTATION);
-                    interactSide = Direction.fromYRot(rotation).getOpposite();
-                }
-
-                interactingsign = true;
-                mc.gameMode.useItemOn(
-                        mc.player,
-                        InteractionHand.MAIN_HAND,
-                        new BlockHitResult(new Vec3(pos.getX(), pos.getY(), pos.getZ()), interactSide, pos, false)
-                );
-                interactingsign = false;
-            }
-        } else {
-            boolean diff = differentText.get();
-
-            List<String> backLines = List.of(
-                    MeteorStarscript.run(MeteorStarscript.compile(diff ? rearText(0) : frontText(0))),
-                    MeteorStarscript.run(MeteorStarscript.compile(diff ? rearText(1) : frontText(1))),
-                    MeteorStarscript.run(MeteorStarscript.compile(diff ? rearText(2) : frontText(2))),
-                    MeteorStarscript.run(MeteorStarscript.compile(diff ? rearText(3) : frontText(3)))
-            );
-
-            mc.player.connection.send(new ServerboundSignUpdatePacket(
-                    pos,
-                    backLines,
-                    SignTextSlot.BACK
-            ));
-
-            editRearPos = null;
-        }
+        BlockPos pos = sign.getBlockPos().immutable();
+        boolean isRear = pos.equals(pendingRearPos);
+        pendingRearPos = null;
 
         event.cancel();
 
-        BlockHitResult signHitResult = new BlockHitResult(
-                new Vec3(pos.getX(), pos.getY(), pos.getZ()),
-                Direction.UP,
-                pos,
-                true
-        );
+        if (!isRear) {
+            List<String> lines = buildLines(this::frontText);
+            queue.add(() -> mc.player.connection.send(new ServerboundSignUpdatePacket(pos, lines, SignTextSlot.FRONT)));
 
-        if (autoDye.get()) {
-            int slot = -1;
-            for (int i = 0; i < 36; i++) {
-                if (dyeColors.get().contains(mc.player.getInventory().getItem(i).getItem())) {
-                    slot = i;
-                    break;
-                }
-            }
-            if (slot == -1 && dyeColors.get().contains(mc.player.getOffhandItem().getItem())) slot = 45;
-            if (slot != -1) {
-                InvUtils.move().from(slot).to(mc.player.getInventory().getSelectedSlot());
-                interactingsign = true;
-                mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, signHitResult, 1));
-                interactingsign = false;
-                InvUtils.move().from(mc.player.getInventory().getSelectedSlot()).toHotbar(slot);
-            }
-        }
+            if (bothside.get()) {
+                // Re-open the sign so the server lets us edit it again, then write the back on the next screen open.
+                queue.add(() -> {
+                    if (!signExists(pos) || !inReach(pos)) return;
 
-        if (autoGlow.get()) {
-            int slot = -1;
-            for (int i = 0; i < 36; i++) {
-                if (mc.player.getInventory().getItem(i).getItem() == Items.GLOW_INK_SAC) {
-                    slot = i;
-                    break;
-                }
+                    BlockState state = mc.level.getBlockState(pos);
+                    Direction interactSide = Direction.DOWN;
+                    if (state.getBlock() instanceof WallHangingSignBlock) {
+                        interactSide = state.getValue(WallHangingSignBlock.FACING).getOpposite();
+                    } else if (state.getBlock() instanceof CeilingHangingSignBlock) {
+                        interactSide = Direction.fromYRot(RotationSegment.convertToDegrees(state.getValue(CeilingHangingSignBlock.ROTATION))).getOpposite();
+                    }
+
+                    pendingRearPos = pos;
+                    pendingRearTime = System.currentTimeMillis();
+                    interact(InteractionHand.MAIN_HAND, signHit(pos, interactSide));
+                });
+            } else {
+                queueDecorations(pos);
             }
-            if (slot == -1 && mc.player.getOffhandItem().getItem() == Items.GLOW_INK_SAC) slot = 45;
-            if (slot != -1) {
-                InvUtils.move().from(slot).to(mc.player.getInventory().getSelectedSlot());
-                interactingsign = true;
-                mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, signHitResult, 2));
-                interactingsign = false;
-                InvUtils.move().from(mc.player.getInventory().getSelectedSlot()).toHotbar(slot);
-            }
+        } else {
+            List<String> lines = buildLines(differentText.get() ? this::rearText : this::frontText);
+            queue.add(() -> mc.player.connection.send(new ServerboundSignUpdatePacket(pos, lines, SignTextSlot.BACK)));
+            queueDecorations(pos);
         }
     }
 
