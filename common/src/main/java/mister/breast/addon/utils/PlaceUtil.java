@@ -3,7 +3,6 @@ package mister.breast.addon.utils;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.player.Rotations;
-import meteordevelopment.meteorclient.utils.player.SwingMode;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
@@ -25,7 +24,7 @@ public class PlaceUtil {
         Runnable place = () -> {
             InvUtils.swap(item.slot(), true);
             mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
-            if (swing) SwingMode.Both.interactSwing(InteractionHand.MAIN_HAND);
+            if (swing) mc.player.swing(InteractionHand.MAIN_HAND);
             InvUtils.swapBack();
         };
 

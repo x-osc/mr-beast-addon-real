@@ -1,11 +1,14 @@
-name: Build and Release
+name: Build and Release (1.21.x)
+
+# This branch builds one jar per Minecraft version listed in settings.gradle.kts.
+# Tag releases from this branch as v<mod version>-1.21.x (e.g. v0.2.0-1.21.x) so they don't clash with main's tags.
 
 on:
   push:
     branches:
-      - main
+      - 1.21.x
     tags:
-      - "v*"
+      - "v*-1.21.x"
   workflow_dispatch:
 
 permissions:
@@ -21,57 +24,52 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # 21 for the Minecraft toolchain, 25 (listed last, so it's the default) to run Gradle
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 25
+          java-version: |
+            21
+            25
 
       - uses: gradle/actions/setup-gradle@v6
 
       - name: build
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            ./gradlew build -Pmod_version="${GITHUB_REF_NAME#v}"
+            MOD_VERSION="${GITHUB_REF_NAME#v}"
+            ./gradlew build -Pmod_version="${MOD_VERSION%-1.21.x}"
           else
             ./gradlew build -Pversion_suffix=-nightly
           fi
 
-      - name: minecraft version
-        id: mc
-        run: |
-          MC=$(grep -E '^minecraft\s*=' gradle/libs.versions.toml | head -n1 | cut -d'"' -f2)
-          test -n "$MC" || { echo "Couldn't read the Minecraft version"; exit 1; }
-          echo "version=$MC" >> "$GITHUB_OUTPUT"
-
       - uses: actions/upload-artifact@v7
         with:
-          name: addon
+          name: addon-1.21.x
           path: |
-            build/libs/*.jar
+            versions/*/build/libs/*.jar
 
       - name: tagged release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-          MC: ${{ steps.mc.outputs.version }}
         run: |
           gh release create "$TAG" \
-            $(ls build/libs/*.jar) \
-            --title "$TAG (for $MC)" \
+            versions/*/build/libs/*.jar \
+            --title "$TAG (for 1.21.4 and 1.21.11)" \
             --generate-notes
 
       - name: prerelease
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/1.21.x'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
-          MC: ${{ steps.mc.outputs.version }}
         run: |
-          gh release delete latest --cleanup-tag --yes || true
-          gh release create latest \
-            $(ls build/libs/*.jar) \
+          gh release delete latest-1.21.x --cleanup-tag --yes || true
+          gh release create latest-1.21.x \
+            versions/*/build/libs/*.jar \
             --prerelease \
             --target "$GITHUB_SHA" \
-            --title "latest prerelease (for $MC)" \
+            --title "latest prerelease (for 1.21.4 and 1.21.11)" \
             --notes "Automated build of ${GITHUB_SHA::7}: $COMMIT_MSG"

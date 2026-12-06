@@ -10,7 +10,6 @@ package mister.breast.addon.modules;
 import meteordevelopment.meteorclient.events.game.OpenScreenEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
-import meteordevelopment.meteorclient.mixin.AbstractSignEditScreenAccessor;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
@@ -29,6 +28,7 @@ import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.DyeItem;
 import net.minecraft.world.item.HangingSignItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -37,13 +37,12 @@ import net.minecraft.world.level.block.CeilingHangingSignBlock;
 import net.minecraft.world.level.block.WallHangingSignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.RotationSegment;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import mister.breast.addon.MrBeastAddon;
-import org.meteordev.starscript.Script;
+import mister.breast.addon.compat.Compat;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -285,10 +284,9 @@ public class EvenBetterAutoSign extends Module {
         if (mc.player == null || mc.gameMode == null) return;
         interactingSign = true;
         try {
-            var swingAnimation = mc.player.getItemInHand(hand).getInteractAnimation();
             if (mc.gameMode.useItemOn(mc.player, hand, hit) instanceof InteractionResult.Success success
-                    && success.swingSource() == InteractionResult.SwingSource.PREDICTED) {
-                mc.player.swing(hand, swingAnimation, false);
+                    && success.swingSource() == InteractionResult.SwingSource.CLIENT) {
+                mc.player.swing(hand);
             }
         } finally {
             interactingSign = false;
@@ -353,7 +351,7 @@ public class EvenBetterAutoSign extends Module {
             interact(InteractionHand.MAIN_HAND, hit);
             InvUtils.swapBack();
         } else if (result.isMain()) {
-            int selected = mc.player.getInventory().getSelectedSlot();
+            int selected = Compat.selectedSlot(mc.player.getInventory());
             InvUtils.quickSwap().fromId(selected).to(result.slot());
             interact(InteractionHand.MAIN_HAND, hit);
             InvUtils.quickSwap().fromId(selected).to(result.slot());
@@ -394,7 +392,7 @@ public class EvenBetterAutoSign extends Module {
     private List<String> buildLines(IntFunction<String> source) {
         List<String> lines = new ArrayList<>(4);
         for (int i = 0; i < 4; i++) {
-            Script script = MeteorStarscript.compile(source.apply(i));
+            var script = MeteorStarscript.compile(source.apply(i));
             String text = script == null ? null : MeteorStarscript.run(script);
             lines.add(text == null ? "" : text);
         }
@@ -409,9 +407,9 @@ public class EvenBetterAutoSign extends Module {
         if (!(event.packet instanceof ServerboundUseItemOnPacket packet)) return;
 
         // Don't try to stack a sign onto a sign the player is placing / clicking themselves.
-        if (mc.player.getItemInHand(packet.hand()).is(ItemTags.SIGNS)) return;
+        if (mc.player.getItemInHand(packet.getHand()).is(ItemTags.SIGNS)) return;
 
-        BlockHitResult hit = packet.hitResult();
+        BlockHitResult hit = packet.getHitResult();
         if (hit.getType() != BlockHitResult.Type.BLOCK) return;
 
         lastPlacedBlock = hit.getBlockPos();
@@ -483,7 +481,7 @@ public class EvenBetterAutoSign extends Module {
     private void onOpenScreen(OpenScreenEvent event) {
         if (!(event.screen instanceof AbstractSignEditScreen) || mc.player == null || mc.level == null) return;
 
-        SignBlockEntity sign = ((AbstractSignEditScreenAccessor) event.screen).meteor$getSign();
+        SignBlockEntity sign = Compat.getSign((AbstractSignEditScreen) event.screen);
         BlockPos pos = sign.getBlockPos().immutable();
         boolean isRear = pos.equals(pendingRearPos);
         pendingRearPos = null;
@@ -492,7 +490,7 @@ public class EvenBetterAutoSign extends Module {
 
         if (!isRear) {
             List<String> lines = buildLines(this::frontText);
-            queue.add(() -> mc.player.connection.send(new ServerboundSignUpdatePacket(pos, lines, SignTextSlot.FRONT)));
+            queue.add(() -> mc.player.connection.send(signUpdate(pos, true, lines)));
 
             if (bothside.get()) {
                 // Re-open the sign so the server lets us edit it again, then write the back on the next screen open.
@@ -516,27 +514,16 @@ public class EvenBetterAutoSign extends Module {
             }
         } else {
             List<String> lines = buildLines(differentText.get() ? this::rearText : this::frontText);
-            queue.add(() -> mc.player.connection.send(new ServerboundSignUpdatePacket(pos, lines, SignTextSlot.BACK)));
+            queue.add(() -> mc.player.connection.send(signUpdate(pos, false, lines)));
             queueDecorations(pos);
         }
     }
 
+    private static ServerboundSignUpdatePacket signUpdate(BlockPos pos, boolean front, List<String> lines) {
+        return new ServerboundSignUpdatePacket(pos, front, lines.get(0), lines.get(1), lines.get(2), lines.get(3));
+    }
+
     private boolean filter(Item item) {
-        return Items.DYE.white().equals(item)
-                || Items.DYE.black().equals(item)
-                || Items.DYE.blue().equals(item)
-                || Items.DYE.brown().equals(item)
-                || Items.DYE.cyan().equals(item)
-                || Items.DYE.gray().equals(item)
-                || Items.DYE.yellow().equals(item)
-                || Items.DYE.red().equals(item)
-                || Items.DYE.green().equals(item)
-                || Items.DYE.lightBlue().equals(item)
-                || Items.DYE.orange().equals(item)
-                || Items.DYE.lime().equals(item)
-                || Items.DYE.purple().equals(item)
-                || Items.DYE.pink().equals(item)
-                || Items.DYE.magenta().equals(item)
-                || Items.DYE.lightGray().equals(item);
+        return item instanceof DyeItem;
     }
 }
