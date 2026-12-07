@@ -10,6 +10,7 @@ download mod
 `EvenBetterAutoSign`  
 `AutoPortal`  
 `PortalTrapper`  
+`ChatBlocker`  
 
 ### other stuff
 `datetime()` starscript function

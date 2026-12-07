@@ -7,6 +7,7 @@ import meteordevelopment.meteorclient.systems.modules.Category;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import mister.breast.addon.compat.Compat;
 import mister.breast.addon.modules.AutoPortal;
+import mister.breast.addon.modules.ChatBlocker;
 import mister.breast.addon.modules.EvenBetterAutoSign;
 import mister.breast.addon.modules.PortalTrapper;
 
@@ -23,6 +24,7 @@ public class MrBeastAddon extends MeteorAddon {
         Modules.get().add(new EvenBetterAutoSign());
         Modules.get().add(new AutoPortal());
         Modules.get().add(new PortalTrapper());
+        Modules.get().add(new ChatBlocker());
 
         Compat.registerStarscriptFunctions();
     }
