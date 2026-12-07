@@ -12,5 +12,8 @@ download mod
 `PortalTrapper`  
 `ChatBlocker`  
 
+### hud
+`AutoLogWarning`
+
 ### other stuff
 `datetime()` starscript function

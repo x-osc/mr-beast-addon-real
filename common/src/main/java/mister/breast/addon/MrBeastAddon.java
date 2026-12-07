@@ -3,9 +3,12 @@ package mister.breast.addon;
 import com.mojang.logging.LogUtils;
 import meteordevelopment.meteorclient.addons.GithubRepo;
 import meteordevelopment.meteorclient.addons.MeteorAddon;
+import meteordevelopment.meteorclient.systems.hud.Hud;
+import meteordevelopment.meteorclient.systems.hud.HudGroup;
 import meteordevelopment.meteorclient.systems.modules.Category;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import mister.breast.addon.compat.Compat;
+import mister.breast.addon.hud.AutoLogWarning;
 import mister.breast.addon.modules.AutoPortal;
 import mister.breast.addon.modules.ChatBlocker;
 import mister.breast.addon.modules.EvenBetterAutoSign;
@@ -16,6 +19,7 @@ import org.slf4j.Logger;
 public class MrBeastAddon extends MeteorAddon {
     public static final Logger LOG = LogUtils.getLogger();
     public static final Category CATEGORY = new Category("MrBeastAddon");
+    public static final HudGroup HUD_GROUP = new HudGroup("MrBeastAddon");
 
     @Override
     public void onInitialize() {
@@ -25,6 +29,8 @@ public class MrBeastAddon extends MeteorAddon {
         Modules.get().add(new AutoPortal());
         Modules.get().add(new PortalTrapper());
         Modules.get().add(new ChatBlocker());
+
+        Hud.get().register(AutoLogWarning.INFO);
 
         Compat.registerStarscriptFunctions();
     }
